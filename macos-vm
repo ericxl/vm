@@ -1,0 +1,146 @@
+#!/bin/bash
+set -e
+
+# Environment variables to pass to VM
+VM_ENV_VARS=(
+    "GEMINI_API_KEY"
+    "ANTHROPIC_API_KEY"
+)
+
+list_vms() {
+    echo "VMs:"
+    tart list 2>/dev/null | tail -n +2 | awk '{print "  " $2 " (" $6 ")"}'
+    echo ""
+}
+
+usage() {
+    echo "Usage: $0 <command> <vmname>"
+    echo ""
+    echo "Commands:"
+    echo "  create <vmname>  Create/start a macOS VM (bridged networking)"
+    echo "  delete <vmname>  Stop and delete a macOS VM"
+    echo "  setup <vmname>   Run setup script on a running macOS VM"
+    echo ""
+    echo "Requirements:"
+    echo "  brew install tart"
+    exit 1
+}
+
+create_vm() {
+    vmname="$1"
+
+    # Create VM if it doesn't exist
+    if tart list 2>/dev/null | grep -q "^local.*$vmname"; then
+        echo "VM '$vmname' exists. Starting..."
+    else
+        echo "Creating VM: $vmname"
+        echo ""
+        echo "Cloning macOS Tahoe base image (~20GB download)..."
+        echo ""
+        tart clone ghcr.io/cirruslabs/macos-tahoe-base:latest "$vmname"
+        tart set "$vmname" --disk-size 100
+        echo ""
+        echo "VM '$vmname' created with 100GB disk."
+    fi
+
+    echo "Starting with bridged networking..."
+    echo "Credentials: admin / admin"
+    echo ""
+    tart run "$vmname" --net-bridged=en0 --no-audio &
+    sleep 2
+    echo "VM window should now be visible."
+}
+
+delete_vm() {
+    vmname="$1"
+    echo "Deleting VM: $vmname"
+
+    # Check if VM exists
+    if ! tart list 2>/dev/null | grep -q "^local.*$vmname"; then
+        echo "Error: VM '$vmname' does not exist."
+        return 1
+    fi
+
+    # Stop VM if running
+    pkill -f "tart run $vmname" 2>/dev/null || true
+    sleep 1
+
+    tart delete "$vmname"
+    echo "VM '$vmname' deleted."
+}
+
+setup_vm() {
+    vmname="$1"
+
+    # Verify VM exists and is running
+    if ! tart list 2>/dev/null | grep -q "^local.*$vmname.*running"; then
+        echo "Error: VM '$vmname' is not running."
+        return 1
+    fi
+
+    echo "Running setup on VM '$vmname'..."
+
+    setup_script="$(dirname "$0")/setup-vm.sh"
+    if [ ! -f "$setup_script" ]; then
+        echo "Error: setup-vm.sh not found"
+        return 1
+    fi
+
+    # Add env vars to .zshrc
+    for var in "${VM_ENV_VARS[@]}"; do
+        if [ -n "${!var}" ]; then
+            value="${!var//\'/\'\\\'\'}"
+            echo "  Setting $var..."
+            tart exec "$vmname" zsh -c "echo \"export $var='$value'\" >> ~/.zshrc"
+        fi
+    done
+
+    # Copy SSH keys from host to VM
+    if [ -f "$HOME/.ssh/id_rsa" ]; then
+        echo "  Copying SSH keys..."
+        tart exec "$vmname" zsh -c "mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat > ~/.ssh/id_rsa << 'EOF'
+$(cat "$HOME/.ssh/id_rsa")
+EOF
+chmod 600 ~/.ssh/id_rsa"
+        [ -f "$HOME/.ssh/id_rsa.pub" ] && tart exec "$vmname" zsh -c "cat > ~/.ssh/id_rsa.pub << 'EOF'
+$(cat "$HOME/.ssh/id_rsa.pub")
+EOF
+chmod 644 ~/.ssh/id_rsa.pub"
+    fi
+
+    # Run setup script (use login shell to get proper PATH)
+    echo "  Running setup-vm.sh..."
+    tart exec "$vmname" zsh -l -c "$(cat "$setup_script")"
+
+    # Set git config from host
+    git_name="$(git config user.name 2>/dev/null || true)"
+    git_email="$(git config user.email 2>/dev/null || true)"
+    [ -n "$git_name" ] && tart exec "$vmname" zsh -c "git config --global user.name '$git_name'"
+    [ -n "$git_email" ] && tart exec "$vmname" zsh -c "git config --global user.email '$git_email'"
+
+    # Clone current repo to VM if in a git directory
+    git_remote="$(git remote get-url origin 2>/dev/null || true)"
+    if [ -n "$git_remote" ]; then
+        echo "  Cloning repository..."
+        tart exec "$vmname" zsh -l -c "cd ~/Documents && git clone '$git_remote'"
+    fi
+
+    echo "Setup finished for VM '$vmname'."
+}
+
+# Main
+if [ -z "$1" ]; then
+    list_vms
+    usage
+fi
+
+if [ -z "$2" ]; then
+    usage
+fi
+
+case "$1" in
+    create) create_vm "$2" ;;
+    delete) delete_vm "$2" ;;
+    setup)  setup_vm "$2" ;;
+    *)      usage ;;
+esac
